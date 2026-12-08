@@ -678,7 +678,7 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
       '--embed-metadata',
       '--embed-thumbnail',
       '--convert-thumbnails', 'jpg',
-      '--ppa', "ThumbnailsConvertor+ffmpeg_o:-vf crop='min(iw,ih)':'min(iw,ih)'",
+      '--ppa', `ThumbnailsConvertor+ffmpeg_o:-vf "crop='min(iw,ih)':'min(iw,ih)'"`,
       '--newline',
       '--progress',
       '--no-playlist',
