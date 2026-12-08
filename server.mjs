@@ -877,6 +877,10 @@ async function serveFileDownload(res, filePath, downloadName, mime) {
 // Router HTTP
 // ---------------------------------------------------------------------------
 
+const downloaderVersion = await execCollect(YTDLP_BIN, ['--version'], 10000)
+  .then((r) => r.code === 0 ? r.stdout.trim() : 'unavailable')
+  .catch(() => 'unavailable');
+
 const server = http.createServer(async (req, res) => {
   try {
     applyCors(req, res);
@@ -894,6 +898,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         ytdlp: YTDLP_BIN,
+        ytdlpVersion: downloaderVersion,
         ffmpeg: FFMPEG_BIN,
         oauth: {
           configured: Boolean(clientId),
@@ -1244,4 +1249,5 @@ server.on('error', (err) => {
 server.listen(PORT, HOST, () => {
   console.log(`ISyTube escuchando en http://${HOST}:${PORT}`);
   console.log(`yt-dlp: ${YTDLP_BIN} | ffmpeg: ${FFMPEG_BIN} | zip: ${ZIP_BIN}`);
+  console.log(`yt-dlp version: ${downloaderVersion}`);
 });

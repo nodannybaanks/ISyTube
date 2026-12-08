@@ -2,9 +2,13 @@ FROM node:24-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg zip curl python3 ca-certificates \
-    && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
-    && chmod a+rx /usr/local/bin/yt-dlp \
     && rm -rf /var/lib/apt/lists/*
+
+# A versioned layer prevents Docker from silently retaining an old "latest".
+ARG YTDLP_VERSION=2026.12.06
+RUN curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp" -o /usr/local/bin/yt-dlp \
+    && chmod a+rx /usr/local/bin/yt-dlp \
+    && test "$(yt-dlp --version)" = "${YTDLP_VERSION}"
 
 WORKDIR /app
 COPY package.json server.mjs ./
