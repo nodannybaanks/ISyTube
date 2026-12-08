@@ -20,6 +20,7 @@ import {
   downloadRangedWithCurl,
   resolveBatchStreaming,
 } from './lib/fast-batch.mjs';
+import { planStoreZip, streamStoreZip } from './lib/store-zip.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -1438,7 +1439,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    // API: Download ZIP of completed tracks in a job
+    // API: Download ZIP of completed tracks in a job (streaming UTF-8 STORE ZIP, zero temp file)
     const zipMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/zip$/);
     if (req.method === 'GET' && zipMatch) {
       const job = jobs.get(zipMatch[1]);
@@ -1446,21 +1447,25 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 404, { error: 'No hay pistas listas para empaquetar.' });
       }
       const files = job.completed
-        .map((c) => path.join(DOWNLOADS_DIR, c.fileName))
-        .filter((p) => fs.existsSync(p));
+        .map((c) => ({ name: c.fileName, fullPath: path.join(DOWNLOADS_DIR, c.fileName) }))
+        .filter((f) => fs.existsSync(f.fullPath));
       if (!files.length) {
         return sendJson(res, 404, { error: 'Los archivos ya no existen en disco.' });
       }
-      const safeTitle = job.playlistTitle.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim() || 'Playlist';
-      const zipPath = path.join(DATA_DIR, `batch_${job.id}.zip`);
-      try { await fsp.unlink(zipPath); } catch {}
-
-      const { code, stderr } = await execCollect(ZIP_BIN, ['-0', '-j', zipPath, ...files], 120000);
-      if (code !== 0) {
-        return sendJson(res, 500, { error: `Error al crear ZIP: ${stderr}` });
+      const safeTitle = job.playlistTitle.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 64) || 'ISyMusic';
+      const plan = await planStoreZip(files, { folder: safeTitle });
+      if (!plan.entries.some((e) => !e.isDir)) {
+        return sendJson(res, 404, { error: 'Los archivos ya no existen en disco.' });
       }
-      await serveFileDownload(res, zipPath, `${safeTitle}.zip`, MIME['.zip']);
-      res.on('close', () => { fsp.unlink(zipPath).catch(() => {}); });
+      res.writeHead(200, {
+        'Content-Type': MIME['.zip'],
+        'Content-Length': plan.totalSize,
+        'Content-Disposition': contentDisposition(`${safeTitle}.zip`),
+        'Cache-Control': 'no-store',
+      });
+      await streamStoreZip(res, plan).catch(() => {
+        if (!res.destroyed) res.destroy();
+      });
       return;
     }
 
@@ -1481,7 +1486,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { files });
     }
 
-    // API: Download ZIP of selected/all ready files organized inside <folder>/
+    // API: Download ZIP of selected/all ready files organized inside <folder>/ (streaming UTF-8 STORE ZIP)
     if (req.method === 'GET' && pathname === '/api/downloads/zip') {
       const requested = url.searchParams.getAll('file').map((f) => path.basename(String(f || '').trim())).filter(Boolean);
       const rawFolder = String(url.searchParams.get('folder') || 'ISyMusic').trim();
@@ -1506,46 +1511,20 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 404, { error: 'No hay pistas listas para empaquetar.' });
       }
 
-      const stageId = crypto.randomBytes(6).toString('hex');
-      const stageRoot = path.join(DATA_DIR, `zip_stage_${stageId}`);
-      const folderDir = path.join(stageRoot, safeFolder);
-      const zipPath = path.join(DATA_DIR, `folder_${stageId}.zip`);
-      await fsp.mkdir(folderDir, { recursive: true });
-
-      const cleanupStage = async () => {
-        await fsp.rm(stageRoot, { recursive: true, force: true }).catch(() => {});
-        await fsp.unlink(zipPath).catch(() => {});
-      };
-
-      try {
-        for (const f of files) {
-          await fsp.symlink(f.fullPath, path.join(folderDir, f.name));
-        }
-        const { code, stderr } = await new Promise((resolve, reject) => {
-          const child = spawn(ZIP_BIN, ['-0', '-r', zipPath, safeFolder], {
-            cwd: stageRoot,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          });
-          const err = [];
-          const timer = setTimeout(() => {
-            try { child.kill('SIGKILL'); } catch {}
-            reject(new Error('zip excedió el tiempo límite'));
-          }, 120000);
-          child.stderr.on('data', (c) => err.push(c));
-          child.on('error', (e) => { clearTimeout(timer); reject(e); });
-          child.on('close', (c) => { clearTimeout(timer); resolve({ code: c, stderr: Buffer.concat(err).toString('utf8') }); });
-        });
-        if (code !== 0) {
-          await cleanupStage();
-          return sendJson(res, 500, { error: `Error al crear ZIP: ${stderr}` });
-        }
-        await serveFileDownload(res, zipPath, `${safeFolder}.zip`, MIME['.zip']);
-        res.on('close', () => { cleanupStage(); });
-        return;
-      } catch (err) {
-        await cleanupStage();
-        throw err;
+      const plan = await planStoreZip(files, { folder: safeFolder });
+      if (!plan.entries.some((e) => !e.isDir)) {
+        return sendJson(res, 404, { error: 'No hay pistas listas para empaquetar.' });
       }
+      res.writeHead(200, {
+        'Content-Type': MIME['.zip'],
+        'Content-Length': plan.totalSize,
+        'Content-Disposition': contentDisposition(`${safeFolder}.zip`),
+        'Cache-Control': 'no-store',
+      });
+      await streamStoreZip(res, plan).catch(() => {
+        if (!res.destroyed) res.destroy();
+      });
+      return;
     }
 
     // API: Download or delete a specific file from downloads

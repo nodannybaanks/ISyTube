@@ -670,8 +670,9 @@ h3 {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   margin-bottom: 12px;
-  gap: 10px;
+  gap: 8px 10px;
 }
 
 .pl-grid {
@@ -1147,6 +1148,18 @@ h3 {
     left: 50%;
     width: calc(100% - 24px);
     bottom: calc(var(--nav-h) + max(8px, var(--sb)) + 10px);
+    padding: 10px 12px 10px 14px;
+    gap: 8px;
+  }
+  .dock-info strong { font-size: 13px; }
+  .dock-info span { font-size: 10.5px; }
+  .dock-actions { gap: 6px; }
+  .dock-actions .cta-btn { padding: 10px 14px; font-size: 13px; }
+  .search-bar input,
+  .pl-filter-bar input,
+  .folder-field input,
+  .stack-form input {
+    font-size: 16px;
   }
   .chamber-card { padding: 34px 18px 30px; }
   .disclaimer-card { padding: 16px; }

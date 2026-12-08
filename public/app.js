@@ -689,8 +689,12 @@ function updateTransferButtonLabel() {
   const label = $('#saveAllFolderLabel');
   if (label) {
     label.textContent = pending.length === 1
-      ? `Pasar 1 pista a «${folder}»`
-      : `Pasar ${pending.length} pistas a «${folder}»`;
+      ? `Descargar ZIP · «${folder}» (1)`
+      : `Descargar ZIP · «${folder}» (${pending.length})`;
+  }
+  const hint = $('#dlTransferHint');
+  if (hint) {
+    hint.innerHTML = `Junta todos los <code>.m4a</code> en <code>${esc(folder)}.zip</code> (con la carpeta <code>${esc(folder)}/</code> adentro) para descomprimir en <strong>Archivos</strong> y los pasa a <strong>Guardados</strong>.`;
   }
 }
 
@@ -715,6 +719,7 @@ function renderDownloadsView() {
   const transferCard = $('#dlTransferCard');
   const folderInput = $('#dlFolderInput');
   const clearSavedBtn = $('#clearSavedBtn');
+  const redownloadSavedZipBtn = $('#redownloadSavedZipBtn');
   const savedFilterBar = $('#dlSavedFilterBar');
 
   if (folderInput && document.activeElement !== folderInput) {
@@ -724,26 +729,21 @@ function renderDownloadsView() {
   if (state.dlView === 'pending') {
     if (transferCard) transferCard.hidden = pending.length === 0;
     if (clearSavedBtn) clearSavedBtn.hidden = true;
+    if (redownloadSavedZipBtn) redownloadSavedZipBtn.hidden = true;
     if (savedFilterBar) savedFilterBar.hidden = true;
 
     renderFolderChips();
     updateTransferButtonLabel();
-    const hint = $('#dlTransferHint');
-    if (hint) {
-      hint.innerHTML = typeof window.showDirectoryPicker === 'function'
-        ? 'Guarda todas las pistas directamente en la carpeta que elijas y las mueve automáticamente a <strong>Guardados</strong>.'
-        : 'Baja todas las pistas en un solo clic dentro de una carpeta lista (<code>.zip</code> para Archivos / ISyMusic) y las mueve a <strong>Guardados</strong>.';
-    }
 
-    $('#dlSummary').textContent = `${pending.length} ${pending.length === 1 ? 'pista pendiente' : 'pistas pendientes'} por pasar a carpeta`;
+    $('#dlSummary').textContent = `${pending.length} ${pending.length === 1 ? 'pista pendiente' : 'pistas pendientes'} para el ZIP`;
     $('#downloadsEmpty').hidden = pending.length > 0;
     if ($('#downloadsEmptyTitle')) {
-      $('#downloadsEmptyTitle').textContent = saved.length > 0 ? 'Todo guardado en carpeta' : 'Aún no hay archivos pendientes';
+      $('#downloadsEmptyTitle').textContent = saved.length > 0 ? 'Todo empaquetado en Guardados' : 'Aún no hay archivos pendientes';
     }
     if ($('#downloadsEmptyText')) {
       $('#downloadsEmptyText').innerHTML = saved.length > 0
-        ? `Ya pasaste tus descargas. Revisa la pestaña <strong>Guardados (${saved.length})</strong> para ver cada carpeta.`
-        : 'Cuando descargues una playlist desde la pestaña YouTube, los archivos <code>.m4a</code> aparecerán aquí listos para pasar a tu carpeta en un clic.';
+        ? `Ya bajaste tus descargas. Revisa <strong>Guardados (${saved.length})</strong> para ver cada carpeta o volver a bajar su ZIP.`
+        : 'Cuando descargues una playlist desde la pestaña YouTube, los archivos <code>.m4a</code> aparecerán aquí listos para juntar en un solo <code>.zip</code>.';
     }
 
     $('#downloadsList').innerHTML = pending.map((f) => `
@@ -790,6 +790,13 @@ function renderDownloadsView() {
   const visible = state.savedFolderFilter
     ? saved.filter((s) => s.folder === state.savedFolderFilter)
     : saved;
+  const visibleOnServer = visible.filter((s) => serverByName.has(s.name));
+  if (redownloadSavedZipBtn) {
+    redownloadSavedZipBtn.hidden = visibleOnServer.length === 0;
+    redownloadSavedZipBtn.textContent = state.savedFolderFilter
+      ? `ZIP (${visibleOnServer.length})`
+      : `Bajar ZIP (${visibleOnServer.length})`;
+  }
 
   $('#dlSummary').textContent = `${visible.length} ${visible.length === 1 ? 'pista guardada' : 'pistas guardadas'}${state.savedFolderFilter ? ` en «${state.savedFolderFilter}»` : ''}`;
   $('#downloadsEmpty').hidden = visible.length > 0;
@@ -827,75 +834,54 @@ function renderDownloadsView() {
   }).join('');
 }
 
+function triggerZipDownload(fileItems, folder) {
+  const qs = new URLSearchParams();
+  qs.set('folder', folder);
+  for (const f of fileItems) qs.append('file', f.name);
+  const downloadHref = apiUrl(`/api/downloads/zip?${qs.toString()}`);
+
+  const a = document.createElement('a');
+  a.href = downloadHref;
+  a.download = `${folder}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 async function saveAllPendingToFolder() {
   const pending = getPendingDownloads();
   if (!pending.length) return;
 
-  const btn = $('#saveAllFolderBtn');
   const folder = normalizeFolderName($('#dlFolderInput')?.value || state.targetFolder);
   rememberFolder(folder);
 
-  // Desktop Chromium: File System Access API escribe directo en la carpeta real elegida
-  if (typeof window.showDirectoryPicker === 'function') {
-    try {
-      const dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
-      const chosenFolder = normalizeFolderName(dirHandle.name || folder);
-      if (btn) btn.disabled = true;
-      showToast(`Guardando ${pending.length} pistas en «${chosenFolder}»…`);
-
-      for (const f of pending) {
-        const res = await fetch(apiUrl(`/api/downloads/${encodeURIComponent(f.name)}`));
-        if (!res.ok) throw new Error(`No se pudo leer ${f.name}`);
-        const blob = await res.blob();
-        const fileHandle = await dirHandle.getFileHandle(f.name, { create: true });
-        const writable = await fileHandle.createWritable();
-        await writable.write(blob);
-        await writable.close();
-      }
-
-      markFilesAsSaved(pending, chosenFolder);
-      state.dlView = 'saved';
-      state.savedFolderFilter = '';
-      renderDownloadsView();
-      showToast(`¡Listo! ${pending.length} pistas guardadas en «${chosenFolder}».`, 'ok');
-      return;
-    } catch (err) {
-      if (err?.name === 'AbortError') return;
-      showToast(`Error guardando en carpeta: ${err.message}`, 'err');
-      return;
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  }
-
-  // iPhone / Safari / iOS PWA: descarga en 1 clic un ZIP con la carpeta <folder>/ dentro (o el M4A si solo hay 1)
-  let downloadHref;
-  if (pending.length === 1) {
-    downloadHref = apiUrl(`/api/downloads/${encodeURIComponent(pending[0].name)}`);
-  } else {
-    const qs = new URLSearchParams();
-    qs.set('folder', folder);
-    for (const f of pending) qs.append('file', f.name);
-    downloadHref = apiUrl(`/api/downloads/zip?${qs.toString()}`);
-  }
-
-  const a = document.createElement('a');
-  a.href = downloadHref;
-  a.download = pending.length === 1 ? pending[0].name : `${folder}.zip`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  // Siempre junta todos los .m4a pendientes (1 o N) en un solo <folder>.zip con <folder>/ adentro
+  // para descomprimir directo en Archivos (iPhone) o Finder/Explorador.
+  triggerZipDownload(pending, folder);
 
   markFilesAsSaved(pending, folder);
   state.dlView = 'saved';
   state.savedFolderFilter = '';
   renderDownloadsView();
   showToast(
-    pending.length === 1
-      ? `1 pista pasada a «${folder}».`
-      : `¡Listo! ${pending.length} pistas pasadas a «${folder}» (.zip listo para abrir en Archivos).`,
+    `¡Listo! Descargando «${folder}.zip» con ${pending.length} ${pending.length === 1 ? 'pista' : 'pistas'} — descomprímelo en Archivos.`,
     'ok',
   );
+}
+
+function redownloadSavedZip() {
+  const serverByName = new Map(state.downloads.map((f) => [f.name, f]));
+  const visible = (state.savedFolderFilter
+    ? state.savedDownloads.filter((s) => s.folder === state.savedFolderFilter)
+    : state.savedDownloads
+  ).filter((s) => serverByName.has(s.name));
+  if (!visible.length) {
+    showToast('Esas pistas ya no están en el servidor.', 'err');
+    return;
+  }
+  const folder = normalizeFolderName(state.savedFolderFilter || visible[0]?.folder || state.targetFolder);
+  triggerZipDownload(visible, folder);
+  showToast(`Descargando «${folder}.zip» (${visible.length} ${visible.length === 1 ? 'pista' : 'pistas'}).`, 'ok');
 }
 
 async function loadDownloads() {
@@ -1084,6 +1070,7 @@ $('#dlSavedFilterBar')?.addEventListener('click', (ev) => {
 });
 
 $('#saveAllFolderBtn')?.addEventListener('click', saveAllPendingToFolder);
+$('#redownloadSavedZipBtn')?.addEventListener('click', redownloadSavedZip);
 
 $('#clearSavedBtn')?.addEventListener('click', () => {
   state.savedDownloads = [];
