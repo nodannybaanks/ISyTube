@@ -12,6 +12,14 @@ import {
   formatYtDlpError,
 } from './lib/ytdlp-options.mjs';
 import { createWarpProxyManager } from './lib/warp-proxy.mjs';
+import {
+  pickBestThumbnailUrl,
+  canUseFastDirectDownload,
+  buildSinglePassMuxArgs,
+  downloadFileWithCurl,
+  downloadRangedWithCurl,
+  resolveBatchStreaming,
+} from './lib/fast-batch.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -163,6 +171,7 @@ function findBin(name) {
 const YTDLP_BIN = findBin('yt-dlp');
 const FFMPEG_BIN = findBin('ffmpeg');
 const ZIP_BIN = findBin('zip');
+const CURL_BIN = findBin('curl');
 
 const warpProxy = createWarpProxyManager({
   dataDir: DATA_DIR,
@@ -173,6 +182,8 @@ warpProxy.start();
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     warpProxy.stop();
+    try { server.close(() => process.exit(0)); } catch {}
+    setTimeout(() => process.exit(0), 1500).unref();
   });
 }
 
@@ -676,7 +687,7 @@ function calcJobOverallPercent(job) {
 
 function emitJobProgress(job, track, trackIndex, stage, trackPct) {
   job.progressByTrack.set(track.id, Math.max(0, Math.min(100, trackPct)));
-  const activeCount = job.activeChildren.size;
+  const activeCount = Math.max(job.activeWorkers || 0, job.activeChildren.size);
   emitJob(job, 'progress', {
     index: job.completed.length + job.failed.length + 1,
     trackIndex,
@@ -855,64 +866,253 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
   });
 }
 
+function trackChild(job, child) {
+  job.activeChildren.add(child);
+  const cleanup = () => job.activeChildren.delete(child);
+  child.on('close', cleanup);
+  child.on('error', cleanup);
+}
+
+async function downloadAndSealFromInfo(track, trackIndex, info, proxyUrl, job) {
+  const index = await readDownloadedIndex();
+  const existingName = index[track.id];
+  if (existingName && fs.existsSync(path.join(DOWNLOADS_DIR, existingName))) {
+    job.progressByTrack.set(track.id, 100);
+    return { fileName: existingName, reused: true };
+  }
+
+  const parsed = parseTrackMetadata(track.title, track.channel, job.playlistTitle);
+  const cleanTitle = (track.cleanTitle || parsed.title || '').trim();
+  const cleanArtist = (track.cleanArtist || parsed.artist || '').trim();
+  const cleanAlbum = (track.cleanAlbum !== undefined ? track.cleanAlbum : parsed.album || '').trim();
+  const displayCleanName = track.cleanName || parsed.cleanName || track.title;
+
+  const finalName = uniqueFilename(displayCleanName, '.m4a');
+  const expectedPath = path.join(DOWNLOADS_DIR, finalName);
+  const tag = `.tmp_${job.id}_${trackIndex}_${crypto.randomBytes(4).toString('hex')}`;
+  const rawAudioPath = path.join(DOWNLOADS_DIR, `${tag}.${info.ext || 'm4a'}`);
+  const rawThumbPath = path.join(DOWNLOADS_DIR, `${tag}.thumb`);
+  const sealedTmpPath = path.join(DOWNLOADS_DIR, `${tag}.sealed.m4a`);
+
+  const thumbUrl = pickBestThumbnailUrl(info);
+  const headers = info.http_headers || {};
+  const isCancelled = () => job.cancelled;
+
+  job.activeWorkers = (job.activeWorkers || 0) + 1;
+  try {
+    emitJobProgress(job, track, trackIndex, 'Descargando audio…', 8);
+
+    const thumbPromise = thumbUrl
+      ? downloadFileWithCurl({
+          curlBin: CURL_BIN,
+          url: thumbUrl,
+          proxy: proxyUrl,
+          outPath: rawThumbPath,
+          timeoutMs: 15000,
+          onChild: (c) => trackChild(job, c),
+        }).catch(() => false)
+      : Promise.resolve(false);
+
+    await downloadRangedWithCurl({
+      curlBin: CURL_BIN,
+      url: info.url,
+      headers,
+      proxy: proxyUrl,
+      outPath: rawAudioPath,
+      filesize: info.filesize,
+      isCancelled,
+      onChild: (c) => trackChild(job, c),
+      onProgress: (pct) => emitJobProgress(job, track, trackIndex, 'Descargando audio…', pct),
+    });
+
+    const hasThumb = await thumbPromise;
+    if (job.cancelled) throw new Error('Cancelado');
+
+    emitJobProgress(job, track, trackIndex, 'Sellando portada 1:1 y átomos MP4…', 94);
+    const muxArgs = buildSinglePassMuxArgs({
+      audioPath: rawAudioPath,
+      thumbPath: hasThumb ? rawThumbPath : '',
+      outputPath: sealedTmpPath,
+      ext: info.ext || 'm4a',
+      meta: { title: cleanTitle, artist: cleanArtist, album: cleanAlbum },
+    });
+    const muxRes = await execCollect(FFMPEG_BIN, muxArgs, 60000);
+    if (muxRes.code !== 0 || !fs.existsSync(sealedTmpPath)) {
+      throw new Error(`FFmpeg 1-pass falló (${muxRes.code})`);
+    }
+    if (job.cancelled) throw new Error('Cancelado');
+
+    await fsp.rename(sealedTmpPath, expectedPath);
+    job.progressByTrack.set(track.id, 100);
+    await recordDownloadedTrack(track.id, finalName);
+    return {
+      fileName: finalName,
+      reused: false,
+      meta: { title: cleanTitle, artist: cleanArtist, album: cleanAlbum },
+    };
+  } finally {
+    job.activeWorkers = Math.max(0, (job.activeWorkers || 1) - 1);
+    await Promise.all([
+      fsp.unlink(rawAudioPath).catch(() => {}),
+      fsp.unlink(rawThumbPath).catch(() => {}),
+      fsp.unlink(sealedTmpPath).catch(() => {}),
+    ]);
+  }
+}
+
 async function runJob(job) {
   job.status = 'running';
   const concurrency = Math.max(1, Math.min(job.concurrency || TRACK_CONCURRENCY, job.tracks.length || 1));
 
-  await runWithConcurrency(
-    job.tracks,
-    concurrency,
-    async (track, i) => {
-      if (job.cancelled) return;
-      if (i > 0 && i < concurrency) {
-        await new Promise((r) => setTimeout(r, i * 250));
-        if (job.cancelled) return;
-      }
-      const trackIndex = i + 1;
-      emitJobProgress(job, track, trackIndex, 'Preparando pista…', 4);
+  const recordSuccess = (track, trackIndex, { fileName, reused, meta }) => {
+    const item = {
+      trackId: track.id,
+      title: track.cleanName || track.title,
+      fileName,
+      reused,
+      meta,
+    };
+    job.completed.push(item);
+    emitJob(job, 'track_done', {
+      ...item,
+      index: job.completed.length + job.failed.length,
+      trackIndex,
+      total: job.tracks.length,
+      overallPercent: calcJobOverallPercent(job),
+      completed: job.completed.length,
+      failed: job.failed.length,
+    });
+  };
 
-      try {
-        const { fileName, reused, meta } = await downloadTrackWithYtDlp(track, trackIndex, job);
-        const item = {
-          trackId: track.id,
-          title: track.cleanName || track.title,
-          fileName,
-          reused,
-          meta,
-        };
-        job.completed.push(item);
-        emitJob(job, 'track_done', {
-          ...item,
-          index: job.completed.length + job.failed.length,
-          trackIndex,
-          total: job.tracks.length,
-          overallPercent: calcJobOverallPercent(job),
-          completed: job.completed.length,
-          failed: job.failed.length,
-        });
-      } catch (err) {
-        if (job.cancelled) return;
-        job.progressByTrack.set(track.id, 100);
-        job.failed.push({
-          trackId: track.id,
-          title: track.cleanName || track.title,
-          error: err.message || String(err),
-        });
-        emitJob(job, 'track_error', {
-          trackId: track.id,
-          title: track.cleanName || track.title,
-          error: err.message || String(err),
-          index: job.completed.length + job.failed.length,
-          trackIndex,
-          total: job.tracks.length,
-          overallPercent: calcJobOverallPercent(job),
-          completed: job.completed.length,
-          failed: job.failed.length,
+  const recordFailure = (track, trackIndex, err) => {
+    if (job.cancelled) return;
+    job.progressByTrack.set(track.id, 100);
+    job.failed.push({
+      trackId: track.id,
+      title: track.cleanName || track.title,
+      error: err?.message || String(err),
+    });
+    emitJob(job, 'track_error', {
+      trackId: track.id,
+      title: track.cleanName || track.title,
+      error: err?.message || String(err),
+      index: job.completed.length + job.failed.length,
+      trackIndex,
+      total: job.tracks.length,
+      overallPercent: calcJobOverallPercent(job),
+      completed: job.completed.length,
+      failed: job.failed.length,
+    });
+  };
+
+  // Reutilizar pistas ya presentes en disco al instante.
+  const index = await readDownloadedIndex();
+  const pending = [];
+  for (let i = 0; i < job.tracks.length; i++) {
+    const track = job.tracks[i];
+    const trackIndex = i + 1;
+    const existingName = index[track.id];
+    if (existingName && fs.existsSync(path.join(DOWNLOADS_DIR, existingName))) {
+      job.progressByTrack.set(track.id, 100);
+      recordSuccess(track, trackIndex, { fileName: existingName, reused: true });
+    } else {
+      pending.push({ track, trackIndex });
+    }
+  }
+
+  await warpProxy.waitReady(15000);
+
+  // Procesar en oleadas de hasta `concurrency` (5) pistas:
+  // 1 solo proceso yt-dlp resuelve las URLs en streaming y, conforme sale cada JSON,
+  // los workers descargan por rangos y sellan el M4A en 1 sola pasada de FFmpeg en paralelo.
+  for (let offset = 0; offset < pending.length; offset += concurrency) {
+    if (job.cancelled) break;
+    const wave = pending.slice(offset, offset + concurrency);
+    for (const { track, trackIndex } of wave) {
+      emitJobProgress(job, track, trackIndex, 'Preparando pista…', 4);
+    }
+
+    const attempts = buildExtractionAttempts({
+      proxy: warpProxy.getProxyUrl(),
+      cookiesFile: getCookiesPath(),
+      preferredLabel: preferredDownloadRoute,
+    });
+    const primaryAttempt = attempts[0];
+    const waveById = new Map();
+    for (const entry of wave) {
+      const vid = extractVideoId(entry.track.url) || entry.track.id;
+      waveById.set(vid, entry);
+      if (entry.track.id) waveById.set(entry.track.id, entry);
+    }
+
+    const handled = new Set();
+    const wavePromises = [];
+
+    const releaseExtract = primaryAttempt.jsRuntime !== 'none' ? await acquireExtractSlot() : () => {};
+    let batchRes = { code: 1, resolvedCount: 0, stderr: '' };
+    try {
+      if (!job.cancelled) {
+        batchRes = await resolveBatchStreaming({
+          ytdlpBin: YTDLP_BIN,
+          baseArgs: buildYtdlpBaseArgs(primaryAttempt),
+          tracks: wave.map((w) => w.track),
+          isCancelled: () => job.cancelled,
+          onChild: (c) => trackChild(job, c),
+          onTrackInfo: (info) => {
+            const match = waveById.get(info.id) || waveById.get(info.display_id);
+            if (!match || handled.has(match.track.id)) return;
+            if (!canUseFastDirectDownload(info)) return;
+            handled.add(match.track.id);
+            preferredDownloadRoute = primaryAttempt.label;
+            const p = downloadAndSealFromInfo(match.track, match.trackIndex, info, primaryAttempt.proxy, job)
+              .then((res) => recordSuccess(match.track, match.trackIndex, res))
+              .catch(async (fastErr) => {
+                if (job.cancelled) return;
+                console.warn(`Fast-path fallback (${match.track.id}): ${fastErr?.message || fastErr}`);
+                try {
+                  const res = await downloadTrackWithYtDlp(match.track, match.trackIndex, job);
+                  recordSuccess(match.track, match.trackIndex, res);
+                } catch (err) {
+                  recordFailure(match.track, match.trackIndex, err);
+                }
+              });
+            wavePromises.push(p);
+          },
         });
       }
-    },
-    () => job.cancelled,
-  );
+    } finally {
+      releaseExtract();
+    }
+
+    // Fallback para cualquier pista no resuelta por el lote rápido (HLS, otro intento o cookies).
+    const missed = wave.filter((w) => !handled.has(w.track.id));
+    if (missed.length && !job.cancelled) {
+      const fbPromise = runWithConcurrency(
+        missed,
+        concurrency,
+        async ({ track, trackIndex }) => {
+          if (job.cancelled) return;
+          try {
+            const res = await downloadTrackWithYtDlp(track, trackIndex, job);
+            recordSuccess(track, trackIndex, res);
+          } catch (err) {
+            recordFailure(track, trackIndex, err);
+          }
+        },
+        () => job.cancelled,
+      );
+      wavePromises.push(fbPromise);
+    }
+
+    await Promise.all(wavePromises);
+    if (batchRes.resolvedCount === 0 && missed.length && batchRes.stderr) {
+      console.warn(JSON.stringify({
+        component: 'yt-dlp-batch', jobId: job.id, route: primaryAttempt.label, exitCode: batchRes.code,
+        diagnostics: batchRes.stderr.split('\n').filter((line) => /WARNING:|ERROR:/i.test(line))
+          .slice(-6).map((line) => line.replace(/https?:\/\/\S+/g, '[URL]')),
+      }));
+    }
+  }
 
   job.status = job.cancelled ? 'cancelled' : 'done';
   emitJob(job, job.cancelled ? 'cancelled' : 'done', {
@@ -1269,7 +1469,7 @@ const server = http.createServer(async (req, res) => {
       const entries = await fsp.readdir(DOWNLOADS_DIR);
       const files = [];
       for (const name of entries) {
-        if (!name.endsWith('.m4a') || name.endsWith('.temp.m4a') || name.endsWith('.tagging.m4a')) continue;
+        if (name.startsWith('.tmp_') || !name.endsWith('.m4a') || name.endsWith('.temp.m4a') || name.endsWith('.tagging.m4a')) continue;
         const stat = await fsp.stat(path.join(DOWNLOADS_DIR, name));
         files.push({
           name,
@@ -1279,6 +1479,73 @@ const server = http.createServer(async (req, res) => {
       }
       files.sort((a, b) => b.mtime - a.mtime);
       return sendJson(res, 200, { files });
+    }
+
+    // API: Download ZIP of selected/all ready files organized inside <folder>/
+    if (req.method === 'GET' && pathname === '/api/downloads/zip') {
+      const requested = url.searchParams.getAll('file').map((f) => path.basename(String(f || '').trim())).filter(Boolean);
+      const rawFolder = String(url.searchParams.get('folder') || 'ISyMusic').trim();
+      const safeFolder = rawFolder.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 64) || 'ISyMusic';
+
+      let targetNames = requested;
+      if (!targetNames.length) {
+        const entries = await fsp.readdir(DOWNLOADS_DIR);
+        targetNames = entries.filter(
+          (name) => !name.startsWith('.tmp_') && name.endsWith('.m4a') && !name.endsWith('.temp.m4a') && !name.endsWith('.tagging.m4a'),
+        );
+      }
+
+      const files = [];
+      for (const name of targetNames) {
+        const fullPath = path.join(DOWNLOADS_DIR, name);
+        if (fullPath.startsWith(DOWNLOADS_DIR) && fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+          files.push({ name, fullPath });
+        }
+      }
+      if (!files.length) {
+        return sendJson(res, 404, { error: 'No hay pistas listas para empaquetar.' });
+      }
+
+      const stageId = crypto.randomBytes(6).toString('hex');
+      const stageRoot = path.join(DATA_DIR, `zip_stage_${stageId}`);
+      const folderDir = path.join(stageRoot, safeFolder);
+      const zipPath = path.join(DATA_DIR, `folder_${stageId}.zip`);
+      await fsp.mkdir(folderDir, { recursive: true });
+
+      const cleanupStage = async () => {
+        await fsp.rm(stageRoot, { recursive: true, force: true }).catch(() => {});
+        await fsp.unlink(zipPath).catch(() => {});
+      };
+
+      try {
+        for (const f of files) {
+          await fsp.symlink(f.fullPath, path.join(folderDir, f.name));
+        }
+        const { code, stderr } = await new Promise((resolve, reject) => {
+          const child = spawn(ZIP_BIN, ['-0', '-r', zipPath, safeFolder], {
+            cwd: stageRoot,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          const err = [];
+          const timer = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch {}
+            reject(new Error('zip excedió el tiempo límite'));
+          }, 120000);
+          child.stderr.on('data', (c) => err.push(c));
+          child.on('error', (e) => { clearTimeout(timer); reject(e); });
+          child.on('close', (c) => { clearTimeout(timer); resolve({ code: c, stderr: Buffer.concat(err).toString('utf8') }); });
+        });
+        if (code !== 0) {
+          await cleanupStage();
+          return sendJson(res, 500, { error: `Error al crear ZIP: ${stderr}` });
+        }
+        await serveFileDownload(res, zipPath, `${safeFolder}.zip`, MIME['.zip']);
+        res.on('close', () => { cleanupStage(); });
+        return;
+      } catch (err) {
+        await cleanupStage();
+        throw err;
+      }
     }
 
     // API: Download or delete a specific file from downloads

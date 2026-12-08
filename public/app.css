@@ -1031,6 +1031,98 @@ h3 {
   color: var(--tx2);
 }
 
+/* Panel 1-clic pasar a carpeta + pestaña Guardados */
+.transfer-card {
+  margin-bottom: 16px;
+  padding: 14px;
+  border-radius: 16px;
+  background: linear-gradient(180deg, rgba(255, 94, 58, 0.09), rgba(20, 18, 25, 0.88));
+  border: 1px solid rgba(255, 94, 58, 0.28);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.28);
+}
+
+.transfer-row {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.folder-field {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(12, 10, 16, 0.78);
+  border: 1px solid var(--line);
+}
+
+.folder-field:focus-within {
+  border-color: rgba(255, 94, 58, 0.55);
+}
+
+.folder-field svg {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+  color: var(--ac2);
+}
+
+.folder-field input {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: 0;
+  outline: none;
+  color: var(--tx);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.folder-field input::placeholder { color: var(--tx3); font-weight: 450; }
+
+.transfer-row .cta-btn {
+  flex: 1 1 210px;
+  padding: 11px 18px;
+}
+
+.folder-chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.transfer-hint {
+  margin: 10px 0 0;
+  font-size: 11.8px;
+  line-height: 1.45;
+  color: var(--tx2);
+}
+
+.section-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.folder-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 620;
+  color: var(--ac2);
+  background: rgba(245, 184, 65, 0.13);
+  border: 1px solid rgba(245, 184, 65, 0.3);
+  margin-right: 6px;
+}
+
 /* Responsive móvil / iPhone */
 @media (max-width: 720px) {
   #rail {
@@ -1049,7 +1141,7 @@ h3 {
   .rail-btn.active::before { display: none; }
   #stage {
     margin-left: 0;
-    padding: calc(var(--st) + 20px) 16px calc(var(--nav-h) + var(--sb) + 110px);
+    padding: calc(max(var(--st), 34px) + 18px) 16px calc(var(--nav-h) + var(--sb) + 110px);
   }
   .action-dock {
     left: 50%;

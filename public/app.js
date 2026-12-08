@@ -11,10 +11,27 @@ const API_BASE = location.hostname.endsWith('.github.io')
 const SESSION_KEY = 'isytube.ytSession';
 const SOUND_ALERT_KEY = 'isytube.soundAlert';
 const PUSH_ALERT_KEY = 'isytube.pushAlert';
+const SAVED_DOWNLOADS_KEY = 'isytube.savedDownloads';
+const LAST_FOLDER_KEY = 'isytube.lastFolder';
+const RECENT_FOLDERS_KEY = 'isytube.recentFolders';
+
+function loadJsonStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 const state = {
   tab: 'youtube',
   mode: 'link',
+  dlView: 'pending',   // 'pending' | 'saved'
+  savedFolderFilter: '',
+  targetFolder: (localStorage.getItem(LAST_FOLDER_KEY) || 'ISyMusic').trim() || 'ISyMusic',
+  recentFolders: loadJsonStorage(RECENT_FOLDERS_KEY, ['ISyMusic']),
+  savedDownloads: loadJsonStorage(SAVED_DOWNLOADS_KEY, []), // [{ name, size, folder, savedAt }]
   ytSession: localStorage.getItem(SESSION_KEY) || '',
   oauth: { configured: false, connected: false },
   playlists: [],
@@ -573,37 +590,170 @@ async function startDownload() {
 }
 
 // ---------------------------------------------------------------------------
-// Descargas guardadas
+// Descargas: Pendientes (1-clic a carpeta) + Guardados (con carpeta destino)
 // ---------------------------------------------------------------------------
+
+function normalizeFolderName(raw) {
+  const clean = String(raw || '').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 64);
+  return clean || 'ISyMusic';
+}
+
+function persistSavedState() {
+  try {
+    localStorage.setItem(SAVED_DOWNLOADS_KEY, JSON.stringify(state.savedDownloads.slice(0, 300)));
+    localStorage.setItem(LAST_FOLDER_KEY, state.targetFolder);
+    localStorage.setItem(RECENT_FOLDERS_KEY, JSON.stringify(state.recentFolders.slice(0, 6)));
+  } catch {}
+}
+
+function rememberFolder(folder) {
+  const clean = normalizeFolderName(folder);
+  state.targetFolder = clean;
+  state.recentFolders = [clean, ...state.recentFolders.filter((f) => f.toLowerCase() !== clean.toLowerCase())].slice(0, 6);
+  persistSavedState();
+}
+
+function savedNameSet() {
+  return new Set(state.savedDownloads.map((s) => s.name));
+}
+
+function getPendingDownloads() {
+  const saved = savedNameSet();
+  return state.downloads.filter((f) => !saved.has(f.name));
+}
+
+function markFilesAsSaved(fileItems, folder) {
+  const cleanFolder = normalizeFolderName(folder);
+  rememberFolder(cleanFolder);
+  const now = Date.now();
+  const byName = new Map(state.savedDownloads.map((s) => [s.name, s]));
+  for (const f of fileItems) {
+    byName.set(f.name, {
+      name: f.name,
+      size: f.size || 0,
+      folder: cleanFolder,
+      savedAt: now,
+    });
+  }
+  state.savedDownloads = [...byName.values()].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+  persistSavedState();
+}
+
+function fmtSavedWhen(ts) {
+  if (!ts) return '';
+  try {
+    const d = new Date(ts);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    const hm = d.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' });
+    return sameDay ? `hoy ${hm}` : `${d.toLocaleDateString('es-MX', { day: '2-digit', month: 'short' })} ${hm}`;
+  } catch {
+    return '';
+  }
+}
+
+function updateDownloadsBadgeOnly() {
+  const pendingCount = getPendingDownloads().length;
+  const badge = $('#dlBadge');
+  if (!badge) return;
+  badge.textContent = pendingCount;
+  badge.hidden = pendingCount === 0;
+}
 
 async function loadDownloadsBadge() {
   try {
     const { files } = await api('/api/downloads');
     state.downloads = files;
-    const badge = $('#dlBadge');
-    badge.textContent = files.length;
-    badge.hidden = files.length === 0;
+    updateDownloadsBadgeOnly();
   } catch {}
 }
 
-async function loadDownloads() {
-  try {
-    const { files } = await api('/api/downloads');
-    state.downloads = files;
-    const badge = $('#dlBadge');
-    badge.textContent = files.length;
-    badge.hidden = files.length === 0;
-    $('#dlSummary').textContent = `${files.length} ${files.length === 1 ? 'archivo' : 'archivos'} M4A en el servidor`;
-    $('#downloadsEmpty').hidden = files.length > 0;
+function renderFolderChips() {
+  const chipsEl = $('#dlFolderChips');
+  if (!chipsEl) return;
+  const suggestions = [...state.recentFolders];
+  const curTitle = state.current?.title ? normalizeFolderName(state.current.title) : '';
+  if (curTitle && !suggestions.some((x) => x.toLowerCase() === curTitle.toLowerCase())) {
+    suggestions.push(curTitle);
+  }
+  const unique = suggestions.slice(0, 5);
+  chipsEl.hidden = unique.length <= 1;
+  chipsEl.innerHTML = unique.map((folder) => {
+    const active = folder.toLowerCase() === state.targetFolder.toLowerCase();
+    return `<button type="button" class="chip-btn${active ? ' primary' : ''}" data-pick-folder="${esc(folder)}">📁 ${esc(folder)}</button>`;
+  }).join('');
+}
 
-    $('#downloadsList').innerHTML = files.map((f) => `
+function updateTransferButtonLabel() {
+  const pending = getPendingDownloads();
+  const folder = normalizeFolderName($('#dlFolderInput')?.value || state.targetFolder);
+  const label = $('#saveAllFolderLabel');
+  if (label) {
+    label.textContent = pending.length === 1
+      ? `Pasar 1 pista a «${folder}»`
+      : `Pasar ${pending.length} pistas a «${folder}»`;
+  }
+}
+
+function renderDownloadsView() {
+  const pending = getPendingDownloads();
+  const saved = state.savedDownloads;
+  const serverByName = new Map(state.downloads.map((f) => [f.name, f]));
+
+  updateDownloadsBadgeOnly();
+
+  const subPending = $('#dlSubPending');
+  const subSaved = $('#dlSubSaved');
+  if (subPending) {
+    subPending.textContent = `Pendientes (${pending.length})`;
+    subPending.classList.toggle('active', state.dlView === 'pending');
+  }
+  if (subSaved) {
+    subSaved.textContent = `Guardados (${saved.length})`;
+    subSaved.classList.toggle('active', state.dlView === 'saved');
+  }
+
+  const transferCard = $('#dlTransferCard');
+  const folderInput = $('#dlFolderInput');
+  const clearSavedBtn = $('#clearSavedBtn');
+  const savedFilterBar = $('#dlSavedFilterBar');
+
+  if (folderInput && document.activeElement !== folderInput) {
+    folderInput.value = state.targetFolder;
+  }
+
+  if (state.dlView === 'pending') {
+    if (transferCard) transferCard.hidden = pending.length === 0;
+    if (clearSavedBtn) clearSavedBtn.hidden = true;
+    if (savedFilterBar) savedFilterBar.hidden = true;
+
+    renderFolderChips();
+    updateTransferButtonLabel();
+    const hint = $('#dlTransferHint');
+    if (hint) {
+      hint.innerHTML = typeof window.showDirectoryPicker === 'function'
+        ? 'Guarda todas las pistas directamente en la carpeta que elijas y las mueve automáticamente a <strong>Guardados</strong>.'
+        : 'Baja todas las pistas en un solo clic dentro de una carpeta lista (<code>.zip</code> para Archivos / ISyMusic) y las mueve a <strong>Guardados</strong>.';
+    }
+
+    $('#dlSummary').textContent = `${pending.length} ${pending.length === 1 ? 'pista pendiente' : 'pistas pendientes'} por pasar a carpeta`;
+    $('#downloadsEmpty').hidden = pending.length > 0;
+    if ($('#downloadsEmptyTitle')) {
+      $('#downloadsEmptyTitle').textContent = saved.length > 0 ? 'Todo guardado en carpeta' : 'Aún no hay archivos pendientes';
+    }
+    if ($('#downloadsEmptyText')) {
+      $('#downloadsEmptyText').innerHTML = saved.length > 0
+        ? `Ya pasaste tus descargas. Revisa la pestaña <strong>Guardados (${saved.length})</strong> para ver cada carpeta.`
+        : 'Cuando descargues una playlist desde la pestaña YouTube, los archivos <code>.m4a</code> aparecerán aquí listos para pasar a tu carpeta en un clic.';
+    }
+
+    $('#downloadsList').innerHTML = pending.map((f) => `
       <div class="track-row" style="cursor:default">
         <div class="track-tx">
           <b>${esc(f.name.replace(/\.m4a$/i, ''))}</b>
-          <span>${fmtSize(f.size)} · M4A</span>
+          <span>${fmtSize(f.size)} · M4A · Pendiente</span>
         </div>
         <div class="track-right">
-          <a class="icon-btn" href="${apiUrl(`/api/downloads/${encodeURIComponent(f.name)}`)}" download aria-label="Guardar">
+          <a class="icon-btn" href="${apiUrl(`/api/downloads/${encodeURIComponent(f.name)}`)}" data-save-one="${esc(f.name)}" download aria-label="Guardar pista">
             <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4M4 19h16"/></svg>
           </a>
           <button type="button" class="icon-btn danger" data-del="${esc(f.name)}" aria-label="Borrar">
@@ -612,6 +762,147 @@ async function loadDownloads() {
         </div>
       </div>
     `).join('');
+    return;
+  }
+
+  // Vista: GUARDADOS
+  if (transferCard) transferCard.hidden = true;
+  if (clearSavedBtn) clearSavedBtn.hidden = saved.length === 0;
+
+  const folders = [...new Set(saved.map((s) => s.folder).filter(Boolean))];
+  if (state.savedFolderFilter && !folders.includes(state.savedFolderFilter)) {
+    state.savedFolderFilter = '';
+  }
+  if (savedFilterBar) {
+    savedFilterBar.hidden = folders.length <= 1;
+    if (folders.length > 1) {
+      savedFilterBar.innerHTML = [
+        `<button type="button" class="chip-btn${!state.savedFolderFilter ? ' primary' : ''}" data-filter-saved="">Todas (${saved.length})</button>`,
+        ...folders.map((folder) => {
+          const count = saved.filter((s) => s.folder === folder).length;
+          const active = state.savedFolderFilter === folder;
+          return `<button type="button" class="chip-btn${active ? ' primary' : ''}" data-filter-saved="${esc(folder)}">📁 ${esc(folder)} (${count})</button>`;
+        }),
+      ].join('');
+    }
+  }
+
+  const visible = state.savedFolderFilter
+    ? saved.filter((s) => s.folder === state.savedFolderFilter)
+    : saved;
+
+  $('#dlSummary').textContent = `${visible.length} ${visible.length === 1 ? 'pista guardada' : 'pistas guardadas'}${state.savedFolderFilter ? ` en «${state.savedFolderFilter}»` : ''}`;
+  $('#downloadsEmpty').hidden = visible.length > 0;
+  if ($('#downloadsEmptyTitle')) {
+    $('#downloadsEmptyTitle').textContent = 'Todavía no hay pistas en Guardados';
+  }
+  if ($('#downloadsEmptyText')) {
+    $('#downloadsEmptyText').innerHTML = 'Cuando pases tus descargas a una carpeta desde <strong>Pendientes</strong>, aparecerán aquí con el nombre de su carpeta.';
+  }
+
+  $('#downloadsList').innerHTML = visible.map((s) => {
+    const onServer = serverByName.has(s.name);
+    const when = fmtSavedWhen(s.savedAt);
+    return `
+      <div class="track-row" style="cursor:default">
+        <div class="track-tx">
+          <b>${esc(s.name.replace(/\.m4a$/i, ''))}</b>
+          <span><span class="folder-pill">📁 ${esc(s.folder || 'ISyMusic')}</span>${fmtSize(s.size || 0)}${when ? ` · ${esc(when)}` : ''}</span>
+        </div>
+        <div class="track-right">
+          ${onServer ? `
+            <a class="icon-btn" href="${apiUrl(`/api/downloads/${encodeURIComponent(s.name)}`)}" download aria-label="Volver a descargar">
+              <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4M4 19h16"/></svg>
+            </a>
+            <button type="button" class="icon-btn" data-unsave="${esc(s.name)}" title="Volver a pendientes" aria-label="Volver a pendientes">
+              <svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h11a5 5 0 1 1 0 10h-2"/></svg>
+            </button>
+          ` : ''}
+          <button type="button" class="icon-btn danger" data-remove-saved="${esc(s.name)}" aria-label="Quitar de guardados">
+            <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function saveAllPendingToFolder() {
+  const pending = getPendingDownloads();
+  if (!pending.length) return;
+
+  const btn = $('#saveAllFolderBtn');
+  const folder = normalizeFolderName($('#dlFolderInput')?.value || state.targetFolder);
+  rememberFolder(folder);
+
+  // Desktop Chromium: File System Access API escribe directo en la carpeta real elegida
+  if (typeof window.showDirectoryPicker === 'function') {
+    try {
+      const dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      const chosenFolder = normalizeFolderName(dirHandle.name || folder);
+      if (btn) btn.disabled = true;
+      showToast(`Guardando ${pending.length} pistas en «${chosenFolder}»…`);
+
+      for (const f of pending) {
+        const res = await fetch(apiUrl(`/api/downloads/${encodeURIComponent(f.name)}`));
+        if (!res.ok) throw new Error(`No se pudo leer ${f.name}`);
+        const blob = await res.blob();
+        const fileHandle = await dirHandle.getFileHandle(f.name, { create: true });
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+      }
+
+      markFilesAsSaved(pending, chosenFolder);
+      state.dlView = 'saved';
+      state.savedFolderFilter = '';
+      renderDownloadsView();
+      showToast(`¡Listo! ${pending.length} pistas guardadas en «${chosenFolder}».`, 'ok');
+      return;
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      showToast(`Error guardando en carpeta: ${err.message}`, 'err');
+      return;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // iPhone / Safari / iOS PWA: descarga en 1 clic un ZIP con la carpeta <folder>/ dentro (o el M4A si solo hay 1)
+  let downloadHref;
+  if (pending.length === 1) {
+    downloadHref = apiUrl(`/api/downloads/${encodeURIComponent(pending[0].name)}`);
+  } else {
+    const qs = new URLSearchParams();
+    qs.set('folder', folder);
+    for (const f of pending) qs.append('file', f.name);
+    downloadHref = apiUrl(`/api/downloads/zip?${qs.toString()}`);
+  }
+
+  const a = document.createElement('a');
+  a.href = downloadHref;
+  a.download = pending.length === 1 ? pending[0].name : `${folder}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+
+  markFilesAsSaved(pending, folder);
+  state.dlView = 'saved';
+  state.savedFolderFilter = '';
+  renderDownloadsView();
+  showToast(
+    pending.length === 1
+      ? `1 pista pasada a «${folder}».`
+      : `¡Listo! ${pending.length} pistas pasadas a «${folder}» (.zip listo para abrir en Archivos).`,
+    'ok',
+  );
+}
+
+async function loadDownloads() {
+  try {
+    const { files } = await api('/api/downloads');
+    state.downloads = files;
+    renderDownloadsView();
   } catch (err) {
     showToast(err.message, 'err');
   }
@@ -758,10 +1049,83 @@ $('#cancelJobBtn').addEventListener('click', async () => {
   await api(`/api/jobs/${state.jobId}/cancel`, { method: 'POST' }).catch(() => {});
 });
 
-$('#openDownloadsTabBtn').addEventListener('click', () => setTab('downloads'));
+$('#openDownloadsTabBtn').addEventListener('click', () => {
+  state.dlView = 'pending';
+  setTab('downloads');
+});
 $('#refreshDlBtn').addEventListener('click', loadDownloads);
 
+$$('[data-dl-view]').forEach((btn) => btn.addEventListener('click', () => {
+  state.dlView = btn.dataset.dlView === 'saved' ? 'saved' : 'pending';
+  renderDownloadsView();
+}));
+
+$('#dlFolderInput')?.addEventListener('input', (e) => {
+  state.targetFolder = normalizeFolderName(e.target.value);
+  updateTransferButtonLabel();
+});
+
+$('#dlFolderChips')?.addEventListener('click', (ev) => {
+  const chip = ev.target.closest('[data-pick-folder]');
+  if (!chip) return;
+  const folder = chip.dataset.pickFolder;
+  state.targetFolder = normalizeFolderName(folder);
+  const input = $('#dlFolderInput');
+  if (input) input.value = state.targetFolder;
+  renderFolderChips();
+  updateTransferButtonLabel();
+});
+
+$('#dlSavedFilterBar')?.addEventListener('click', (ev) => {
+  const chip = ev.target.closest('[data-filter-saved]');
+  if (!chip) return;
+  state.savedFolderFilter = chip.dataset.filterSaved || '';
+  renderDownloadsView();
+});
+
+$('#saveAllFolderBtn')?.addEventListener('click', saveAllPendingToFolder);
+
+$('#clearSavedBtn')?.addEventListener('click', () => {
+  state.savedDownloads = [];
+  state.savedFolderFilter = '';
+  persistSavedState();
+  renderDownloadsView();
+  showToast('Historial de Guardados limpiado.');
+});
+
 $('#downloadsList').addEventListener('click', async (ev) => {
+  const saveOne = ev.target.closest('[data-save-one]');
+  if (saveOne) {
+    const name = saveOne.dataset.saveOne;
+    const item = state.downloads.find((f) => f.name === name) || { name, size: 0 };
+    const folder = normalizeFolderName($('#dlFolderInput')?.value || state.targetFolder);
+    markFilesAsSaved([item], folder);
+    setTimeout(() => {
+      renderDownloadsView();
+      showToast(`Guardada en «${folder}».`, 'ok');
+    }, 250);
+    return;
+  }
+
+  const unsave = ev.target.closest('[data-unsave]');
+  if (unsave) {
+    const name = unsave.dataset.unsave;
+    state.savedDownloads = state.savedDownloads.filter((s) => s.name !== name);
+    persistSavedState();
+    renderDownloadsView();
+    showToast('Movida de vuelta a Pendientes.');
+    return;
+  }
+
+  const remSaved = ev.target.closest('[data-remove-saved]');
+  if (remSaved) {
+    const name = remSaved.dataset.removeSaved;
+    state.savedDownloads = state.savedDownloads.filter((s) => s.name !== name);
+    persistSavedState();
+    renderDownloadsView();
+    return;
+  }
+
   const btn = ev.target.closest('[data-del]');
   if (!btn) return;
   const name = btn.dataset.del;

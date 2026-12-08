@@ -210,16 +210,41 @@
           <header class="view-head">
             <div class="kicker">BIBLIOTECA LISTA PARA ISYMUSIC</div>
             <h1>Descargas</h1>
+            <div class="pills" role="tablist" aria-label="Vista de descargas">
+              <button type="button" class="pill active" id="dlSubPending" data-dl-view="pending">Pendientes (0)</button>
+              <button type="button" class="pill" id="dlSubSaved" data-dl-view="saved">Guardados (0)</button>
+            </div>
           </header>
 
-          <div class="section-bar">
-            <span class="sub" id="dlSummary">0 archivos M4A en el servidor</span>
-            <button type="button" class="ghost-btn" id="refreshDlBtn">Actualizar</button>
+          <!-- Panel 1-clic para pasar todas las pendientes a una carpeta -->
+          <div id="dlTransferCard" class="transfer-card" hidden>
+            <div class="transfer-row">
+              <label class="folder-field" for="dlFolderInput">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+                <input id="dlFolderInput" type="text" placeholder="Nombre de carpeta (ej. ISyMusic)" autocomplete="off" maxlength="64">
+              </label>
+              <button type="button" class="cta-btn" id="saveAllFolderBtn">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4-4m4 4 4-4M4 19h16"/></svg>
+                <span id="saveAllFolderLabel">Pasar a carpeta</span>
+              </button>
+            </div>
+            <div id="dlFolderChips" class="folder-chips" hidden></div>
+            <p class="transfer-hint" id="dlTransferHint">Descarga todas las pistas listas dentro de una sola carpeta (<code>.zip</code>) o directo a tu carpeta elegida, y las mueve a <strong>Guardados</strong>.</p>
           </div>
 
+          <div class="section-bar">
+            <span class="sub" id="dlSummary">0 pistas pendientes por guardar</span>
+            <div class="section-bar-actions">
+              <button type="button" class="ghost-btn danger" id="clearSavedBtn" hidden>Limpiar historial</button>
+              <button type="button" class="ghost-btn" id="refreshDlBtn">Actualizar</button>
+            </div>
+          </div>
+
+          <div id="dlSavedFilterBar" class="folder-chips" style="margin-bottom:12px" hidden></div>
+
           <div id="downloadsEmpty" class="chamber-card compact" hidden>
-            <h2>Aún no hay archivos descargados</h2>
-            <p>Cuando descargues una playlist desde la pestaña YouTube, los archivos <code>.m4a</code> aparecerán aquí listos para bajar a tu iPhone.</p>
+            <h2 id="downloadsEmptyTitle">Aún no hay archivos pendientes</h2>
+            <p id="downloadsEmptyText">Cuando descargues una playlist desde la pestaña YouTube, los archivos <code>.m4a</code> aparecerán aquí listos para pasar a tu carpeta en un clic.</p>
           </div>
 
           <div id="downloadsList" class="tracks-list"></div>

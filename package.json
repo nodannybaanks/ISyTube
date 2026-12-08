@@ -7,9 +7,9 @@
   "scripts": {
     "dev": "PORT=3000 node server.mjs",
     "start": "node server.mjs",
-    "build": "node --check server.mjs && node --check public/app.js && node --check lib/track-meta.mjs && node --check lib/ytdlp-options.mjs && node --check lib/warp-proxy.mjs",
+    "build": "node --check server.mjs && node --check public/app.js && node --check lib/track-meta.mjs && node --check lib/ytdlp-options.mjs && node --check lib/warp-proxy.mjs && node --check lib/fast-batch.mjs",
     "stamp": "node scripts/stamp-build.mjs",
-    "lint": "node --check server.mjs && node --check public/app.js && node --check lib/track-meta.mjs && node --check lib/ytdlp-options.mjs && node --check lib/warp-proxy.mjs",
+    "lint": "node --check server.mjs && node --check public/app.js && node --check lib/track-meta.mjs && node --check lib/ytdlp-options.mjs && node --check lib/warp-proxy.mjs && node --check lib/fast-batch.mjs",
     "test": "node --test lib/*.test.mjs"
   },
   "engines": {
