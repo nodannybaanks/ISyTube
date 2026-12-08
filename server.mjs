@@ -682,7 +682,6 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
       '--newline',
       '--progress',
       '--no-playlist',
-      '--no-warnings',
       '--ffmpeg-location', path.dirname(FFMPEG_BIN),
       '-o', outTemplate,
       '--', track.url,
@@ -741,6 +740,12 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
         });
       }
       const errLine = formatYtDlpError(stderrBuf, code);
+      // Keep extraction diagnostics in operator logs, without URLs/session data.
+      console.warn(JSON.stringify({
+        component: 'yt-dlp', jobId: job.id, exitCode: code,
+        diagnostics: stderrBuf.split('\n').filter((line) => /WARNING:|ERROR:/i.test(line))
+          .slice(-8).map((line) => line.replace(/https?:\/\/\S+/g, '[URL]')),
+      }));
       reject(new Error(errLine));
     });
   });
