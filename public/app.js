@@ -510,6 +510,14 @@ async function startDownload() {
       loadDownloadsBadge();
     });
 
+    es.addEventListener('track_error', (ev) => {
+      const d = JSON.parse(ev.data);
+      if (typeof d.overallPercent === 'number') {
+        $('#jobBar').style.width = `${Math.max(4, Math.min(100, d.overallPercent)).toFixed(1)}%`;
+      }
+      $('#jobCounter').textContent = `${(d.completed ?? 0) + (d.failed ?? 0)} / ${d.total}`;
+    });
+
     const onFinish = (ev, cancelled = false) => {
       const d = JSON.parse(ev.data);
       es.close();

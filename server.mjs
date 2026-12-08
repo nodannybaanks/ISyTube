@@ -41,7 +41,7 @@ const EXTRA_ORIGINS = (process.env.ALLOW_ORIGIN || '')
 const DOWNLOAD_TTL_MIN = Number(process.env.DOWNLOAD_TTL_MIN ?? 30);
 const MAX_ACTIVE_JOBS = Number(process.env.MAX_ACTIVE_JOBS) || 3;
 const MAX_BATCH_TRACKS = Number(process.env.MAX_BATCH_TRACKS) || 60;
-const TRACK_CONCURRENCY = Math.max(1, Math.min(6, Number(process.env.TRACK_CONCURRENCY) || 3));
+const TRACK_CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.TRACK_CONCURRENCY) || 5));
 const COOKIES_FILE = path.join(DATA_DIR, 'cookies.txt');
 
 function isAllowedOrigin(origin) {
@@ -647,6 +647,7 @@ async function stampCleanMp4Atoms(filePath, { title, artist, album }) {
     const metaArgs = buildFfmpegMetadataArgs({ title, artist, album });
     const args = [
       '-y',
+      '-threads', '1',
       '-i', filePath,
       '-map', '0',
       '-c', 'copy',
@@ -691,6 +692,24 @@ function emitJobProgress(job, track, trackIndex, stage, trackPct) {
   });
 }
 
+// Semáforo para la fase de extracción/reto JS (EJS) de yt-dlp: evita que 5
+// procesos lancen el solver V8 al mismo milisegundo (lo que saturaría los 512 MB
+// de RAM en Render), permitiendo 5 descargas y empaquetados FFmpeg en paralelo.
+let extractGateChain = Promise.resolve();
+function acquireExtractSlot() {
+  let release;
+  const next = new Promise((r) => { release = r; });
+  const prev = extractGateChain;
+  extractGateChain = extractGateChain.then(() => next);
+  let released = false;
+  return prev.then(() => () => {
+    if (!released) {
+      released = true;
+      release();
+    }
+  });
+}
+
 function downloadTrackWithYtDlp(track, trackIndex, job) {
   return new Promise(async (resolve, reject) => {
     const index = await readDownloadedIndex();
@@ -716,75 +735,93 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
       cookiesFile: getCookiesPath(),
     });
 
-    const runSingleAttempt = (attempt) => new Promise((attResolve, attReject) => {
-      const args = [
-        ...buildYtdlpBaseArgs(attempt),
-        '-f', 'bestaudio[ext=m4a]/bestaudio/best',
-        '--extract-audio',
-        '--audio-format', 'm4a',
-        '--audio-quality', '0',
-        '--embed-metadata',
-        '--embed-thumbnail',
-        '--convert-thumbnails', 'jpg',
-        '--ppa', `ThumbnailsConvertor+ffmpeg_o:-vf "crop='min(iw,ih)':'min(iw,ih)'"`,
-        '--newline',
-        '--progress',
-        '--no-playlist',
-        '--ffmpeg-location', path.dirname(FFMPEG_BIN),
-        '-o', outTemplate,
-        '--', track.url,
-      ];
+    const runSingleAttempt = async (attempt) => {
+      const releaseExtract = await acquireExtractSlot();
+      if (job.cancelled) {
+        releaseExtract();
+        throw new Error('Cancelado');
+      }
+      return new Promise((attResolve, attReject) => {
+        const extractTimer = setTimeout(releaseExtract, 45000);
+        const doneExtract = () => {
+          clearTimeout(extractTimer);
+          releaseExtract();
+        };
 
-      const child = spawn(YTDLP_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      job.activeChildren.add(child);
+        const args = [
+          ...buildYtdlpBaseArgs(attempt),
+          '-f', 'bestaudio[ext=m4a]/bestaudio/best',
+          '--extract-audio',
+          '--audio-format', 'm4a',
+          '--audio-quality', '0',
+          '--embed-metadata',
+          '--embed-thumbnail',
+          '--convert-thumbnails', 'jpg',
+          '--ppa', `ThumbnailsConvertor+ffmpeg_o:-vf "crop='min(iw,ih)':'min(iw,ih)'"`,
+          '--newline',
+          '--progress',
+          '--no-playlist',
+          '--ffmpeg-location', path.dirname(FFMPEG_BIN),
+          '-o', outTemplate,
+          '--', track.url,
+        ];
 
-      let stderrBuf = '';
-      const onLine = (line) => {
-        const m = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
-        if (m) {
-          const pct = Math.min(92, Math.max(4, parseFloat(m[1]) * 0.92));
-          emitJobProgress(job, track, trackIndex, 'Descargando audio…', pct);
-        } else if (/\[ExtractAudio\]|\[EmbedThumbnail\]|\[Metadata\]/.test(line)) {
-          emitJobProgress(job, track, trackIndex, 'Incrustando portada 1:1 y átomos ISyMusic…', 95);
-        }
-      };
+        const child = spawn(YTDLP_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        job.activeChildren.add(child);
 
-      let stdoutCarry = '';
-      child.stdout.on('data', (chunk) => {
-        stdoutCarry += chunk.toString('utf8');
-        const lines = stdoutCarry.split(/\r?\n/);
-        stdoutCarry = lines.pop() || '';
-        for (const l of lines) onLine(l);
+        let stderrBuf = '';
+        const onLine = (line) => {
+          if (/^\[info\]\s+\S+:\s+Downloading|^\[download\]/i.test(line)) {
+            doneExtract();
+          }
+          const m = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
+          if (m) {
+            const pct = Math.min(92, Math.max(4, parseFloat(m[1]) * 0.92));
+            emitJobProgress(job, track, trackIndex, 'Descargando audio…', pct);
+          } else if (/\[ExtractAudio\]|\[EmbedThumbnail\]|\[Metadata\]/.test(line)) {
+            emitJobProgress(job, track, trackIndex, 'Incrustando portada 1:1 y átomos ISyMusic…', 95);
+          }
+        };
+
+        let stdoutCarry = '';
+        child.stdout.on('data', (chunk) => {
+          stdoutCarry += chunk.toString('utf8');
+          const lines = stdoutCarry.split(/\r?\n/);
+          stdoutCarry = lines.pop() || '';
+          for (const l of lines) onLine(l);
+        });
+
+        child.stderr.on('data', (chunk) => {
+          stderrBuf += chunk.toString('utf8');
+        });
+
+        child.on('error', (err) => {
+          doneExtract();
+          job.activeChildren.delete(child);
+          attReject(err);
+        });
+
+        child.on('close', (code) => {
+          doneExtract();
+          job.activeChildren.delete(child);
+          if (job.cancelled) {
+            return attReject(new Error('Cancelado'));
+          }
+          const expectedPath = path.join(DOWNLOADS_DIR, finalName);
+          if (code === 0 && fs.existsSync(expectedPath)) {
+            return attResolve(expectedPath);
+          }
+          const errLine = formatYtDlpError(stderrBuf, code);
+          // Keep extraction diagnostics in operator logs, without URLs/session data.
+          console.warn(JSON.stringify({
+            component: 'yt-dlp', jobId: job.id, route: attempt.label, exitCode: code,
+            diagnostics: stderrBuf.split('\n').filter((line) => /WARNING:|ERROR:/i.test(line))
+              .slice(-8).map((line) => line.replace(/https?:\/\/\S+/g, '[URL]')),
+          }));
+          attReject(new Error(errLine));
+        });
       });
-
-      child.stderr.on('data', (chunk) => {
-        stderrBuf += chunk.toString('utf8');
-      });
-
-      child.on('error', (err) => {
-        job.activeChildren.delete(child);
-        attReject(err);
-      });
-
-      child.on('close', (code) => {
-        job.activeChildren.delete(child);
-        if (job.cancelled) {
-          return attReject(new Error('Cancelado'));
-        }
-        const expectedPath = path.join(DOWNLOADS_DIR, finalName);
-        if (code === 0 && fs.existsSync(expectedPath)) {
-          return attResolve(expectedPath);
-        }
-        const errLine = formatYtDlpError(stderrBuf, code);
-        // Keep extraction diagnostics in operator logs, without URLs/session data.
-        console.warn(JSON.stringify({
-          component: 'yt-dlp', jobId: job.id, route: attempt.label, exitCode: code,
-          diagnostics: stderrBuf.split('\n').filter((line) => /WARNING:|ERROR:/i.test(line))
-            .slice(-8).map((line) => line.replace(/https?:\/\/\S+/g, '[URL]')),
-        }));
-        attReject(new Error(errLine));
-      });
-    });
+    };
 
     let lastErr = new Error('El servidor no pudo obtener el audio de YouTube.');
     for (const attempt of attempts) {
@@ -815,13 +852,17 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
 
 async function runJob(job) {
   job.status = 'running';
-  const concurrency = Math.min(TRACK_CONCURRENCY, job.tracks.length || 1);
+  const concurrency = Math.max(1, Math.min(job.concurrency || TRACK_CONCURRENCY, job.tracks.length || 1));
 
   await runWithConcurrency(
     job.tracks,
     concurrency,
     async (track, i) => {
       if (job.cancelled) return;
+      if (i > 0 && i < concurrency) {
+        await new Promise((r) => setTimeout(r, i * 250));
+        if (job.cancelled) return;
+      }
       const trackIndex = i + 1;
       emitJobProgress(job, track, trackIndex, 'Preparando pista…', 4);
 
@@ -962,6 +1003,7 @@ const server = http.createServer(async (req, res) => {
         ytdlp: YTDLP_BIN,
         ytdlpVersion: downloaderVersion,
         ffmpeg: FFMPEG_BIN,
+        trackConcurrency: TRACK_CONCURRENCY,
         cookiesLoaded: hasCookiesFile(),
         proxy: warpProxy.getPublicStatus(),
         oauth: {
@@ -1116,11 +1158,16 @@ const server = http.createServer(async (req, res) => {
       if (runningCount >= MAX_ACTIVE_JOBS) {
         return sendJson(res, 429, { error: 'El servidor está ocupado con otras descargas. Intenta de nuevo en un momento.' });
       }
+      const requestedConcurrency = Number(body.concurrency);
+      const effectiveConcurrency = Number.isFinite(requestedConcurrency) && requestedConcurrency >= 1
+        ? Math.min(TRACK_CONCURRENCY, Math.floor(requestedConcurrency), tracks.length)
+        : Math.min(TRACK_CONCURRENCY, tracks.length);
       const jobId = crypto.randomBytes(8).toString('hex');
       const job = {
         id: jobId,
         playlistTitle: String(body.playlistTitle || 'Playlist'),
         tracks,
+        concurrency: effectiveConcurrency,
         status: 'queued',
         createdAt: Date.now(),
         currentIndex: 0,
@@ -1134,7 +1181,7 @@ const server = http.createServer(async (req, res) => {
       };
       jobs.set(jobId, job);
       runJob(job);
-      return sendJson(res, 201, { jobId, concurrency: Math.min(TRACK_CONCURRENCY, tracks.length) });
+      return sendJson(res, 201, { jobId, concurrency: effectiveConcurrency });
     }
 
     // API: Job SSE stream
@@ -1147,6 +1194,7 @@ const server = http.createServer(async (req, res) => {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
       });
       res.write('retry: 2000\n\n');
 
@@ -1159,7 +1207,15 @@ const server = http.createServer(async (req, res) => {
       }
 
       job.clients.add(res);
-      req.on('close', () => job.clients.delete(res));
+      const keepalive = setInterval(() => {
+        try { res.write(': keepalive\n\n'); } catch {}
+      }, 15000);
+      const cleanup = () => {
+        clearInterval(keepalive);
+        job.clients.delete(res);
+      };
+      req.on('close', cleanup);
+      res.on('close', cleanup);
       return;
     }
 
@@ -1207,7 +1263,7 @@ const server = http.createServer(async (req, res) => {
       const entries = await fsp.readdir(DOWNLOADS_DIR);
       const files = [];
       for (const name of entries) {
-        if (!name.endsWith('.m4a')) continue;
+        if (!name.endsWith('.m4a') || name.endsWith('.temp.m4a') || name.endsWith('.tagging.m4a')) continue;
         const stat = await fsp.stat(path.join(DOWNLOADS_DIR, name));
         files.push({
           name,

@@ -11,6 +11,8 @@ services:
         value: "30"
       - key: MAX_ACTIVE_JOBS
         value: "3"
+      - key: TRACK_CONCURRENCY
+        value: "5"
       - key: MAX_BATCH_TRACKS
         value: "60"
       - key: ALLOW_ORIGIN
