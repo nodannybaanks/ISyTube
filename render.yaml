@@ -15,3 +15,5 @@ services:
         value: "60"
       - key: ALLOW_ORIGIN
         value: https://dannybaanks.github.io
+      - key: WARP_ENABLED
+        value: "1"

@@ -44,4 +44,4 @@ Las credenciales y el `refresh_token` se guardan únicamente en `.data/oauth.jso
 El repositorio incluye `Dockerfile` y `render.yaml` con limpieza automática cada 30 min (`DOWNLOAD_TTL_MIN=30`) y límite de concurrencia (`MAX_ACTIVE_JOBS=3`).
 
 1. En Render: **New → Blueprint** → selecciona `DannyBaanks/ISyTube` → **Apply**.
-2. Si YouTube muestra verificación anti-bot en una IP de datacenter, exporta `cookies.txt` de una cuenta secundaria en base64 (`base64 -w0 cookies.txt`) y agrégalo como variable de entorno `YTDLP_COOKIES_B64`.
+2. En Render (`RENDER=true` o `WARP_ENABLED=1`), el contenedor levanta automáticamente un proxy local userspace de **Cloudflare WARP** (`wgcf` + `wireproxy`) para evitar bloqueos `429/403` de IP de datacenter; también puedes forzar un proxy propio con `YTDLP_PROXY` o agregar cookies de respaldo en base64 (`base64 -w0 cookies.txt`) en `YTDLP_COOKIES_B64`.

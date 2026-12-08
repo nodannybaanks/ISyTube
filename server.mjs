@@ -6,7 +6,12 @@
  */
 
 import http from 'node:http';
-import { ytdlpBaseArgs as buildYtdlpBaseArgs, formatYtDlpError } from './lib/ytdlp-options.mjs';
+import {
+  ytdlpBaseArgs as buildYtdlpBaseArgs,
+  buildExtractionAttempts,
+  formatYtDlpError,
+} from './lib/ytdlp-options.mjs';
+import { createWarpProxyManager } from './lib/warp-proxy.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -109,8 +114,16 @@ if (process.env.YTDLP_COOKIES_B64) {
   }
 }
 
-function ytdlpBaseArgs() {
-  return buildYtdlpBaseArgs(fs.existsSync(COOKIES_FILE) ? COOKIES_FILE : '');
+function hasCookiesFile() {
+  try {
+    return fs.existsSync(COOKIES_FILE) && fs.statSync(COOKIES_FILE).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function getCookiesPath() {
+  return hasCookiesFile() ? COOKIES_FILE : '';
 }
 
 function extractVideoId(input) {
@@ -150,6 +163,18 @@ function findBin(name) {
 const YTDLP_BIN = findBin('yt-dlp');
 const FFMPEG_BIN = findBin('ffmpeg');
 const ZIP_BIN = findBin('zip');
+
+const warpProxy = createWarpProxyManager({
+  dataDir: DATA_DIR,
+  env: process.env,
+  findBin,
+});
+warpProxy.start();
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    warpProxy.stop();
+  });
+}
 
 function execCollect(bin, args, timeoutMs = 45000) {
   return new Promise((resolve, reject) => {
@@ -473,18 +498,34 @@ async function resolveWithYtDlp(input) {
   const isUrl = /^https?:\/\//i.test(q);
   const target = isUrl ? q : `ytsearch15:${q}`;
 
-  const { code, stdout, stderr } = await execCollect(
-    YTDLP_BIN,
-    [...ytdlpBaseArgs(), '--flat-playlist', '-J', '--no-warnings', '--ignore-errors', target],
-    60000,
-  );
+  await warpProxy.waitReady(15000);
+  const attempts = buildExtractionAttempts({
+    proxy: warpProxy.getProxyUrl(),
+    cookiesFile: getCookiesPath(),
+  });
 
   let data = null;
-  if (stdout.trim()) {
-    try {
-      data = JSON.parse(stdout);
-    } catch {
-      data = null;
+  let lastStderr = '';
+  let lastCode = 1;
+
+  for (const attempt of attempts) {
+    const { code, stdout, stderr } = await execCollect(
+      YTDLP_BIN,
+      [...buildYtdlpBaseArgs(attempt), '--flat-playlist', '-J', '--no-warnings', '--ignore-errors', target],
+      60000,
+    );
+    lastStderr = stderr;
+    lastCode = code;
+    if (stdout.trim()) {
+      try {
+        const parsed = JSON.parse(stdout);
+        if (parsed && typeof parsed === 'object') {
+          data = parsed;
+          break;
+        }
+      } catch {
+        data = null;
+      }
     }
   }
 
@@ -509,7 +550,7 @@ async function resolveWithYtDlp(input) {
   }
 
   if (!data || typeof data !== 'object') {
-    throw new Error(formatYtDlpError(stderr, code));
+    throw new Error(formatYtDlpError(lastStderr, lastCode));
   }
 
   const downloadedIndex = await readDownloadedIndex();
@@ -669,62 +710,87 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
     const stem = finalName.replace(/\.m4a$/i, '');
     const outTemplate = path.join(DOWNLOADS_DIR, `${stem}.%(ext)s`);
 
-    const args = [
-      ...ytdlpBaseArgs(),
-      '-f', 'bestaudio[ext=m4a]/bestaudio/best',
-      '--extract-audio',
-      '--audio-format', 'm4a',
-      '--audio-quality', '0',
-      '--embed-metadata',
-      '--embed-thumbnail',
-      '--convert-thumbnails', 'jpg',
-      '--ppa', `ThumbnailsConvertor+ffmpeg_o:-vf "crop='min(iw,ih)':'min(iw,ih)'"`,
-      '--newline',
-      '--progress',
-      '--no-playlist',
-      '--ffmpeg-location', path.dirname(FFMPEG_BIN),
-      '-o', outTemplate,
-      '--', track.url,
-    ];
-
-    const child = spawn(YTDLP_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    job.activeChildren.add(child);
-
-    let stderrBuf = '';
-    const onLine = (line) => {
-      const m = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
-      if (m) {
-        const pct = Math.min(92, Math.max(4, parseFloat(m[1]) * 0.92));
-        emitJobProgress(job, track, trackIndex, 'Descargando audio…', pct);
-      } else if (/\[ExtractAudio\]|\[EmbedThumbnail\]|\[Metadata\]/.test(line)) {
-        emitJobProgress(job, track, trackIndex, 'Incrustando portada 1:1 y átomos ISyMusic…', 95);
-      }
-    };
-
-    let stdoutCarry = '';
-    child.stdout.on('data', (chunk) => {
-      stdoutCarry += chunk.toString('utf8');
-      const lines = stdoutCarry.split(/\r?\n/);
-      stdoutCarry = lines.pop() || '';
-      for (const l of lines) onLine(l);
+    await warpProxy.waitReady(15000);
+    const attempts = buildExtractionAttempts({
+      proxy: warpProxy.getProxyUrl(),
+      cookiesFile: getCookiesPath(),
     });
 
-    child.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString('utf8');
+    const runSingleAttempt = (attempt) => new Promise((attResolve, attReject) => {
+      const args = [
+        ...buildYtdlpBaseArgs(attempt),
+        '-f', 'bestaudio[ext=m4a]/bestaudio/best',
+        '--extract-audio',
+        '--audio-format', 'm4a',
+        '--audio-quality', '0',
+        '--embed-metadata',
+        '--embed-thumbnail',
+        '--convert-thumbnails', 'jpg',
+        '--ppa', `ThumbnailsConvertor+ffmpeg_o:-vf "crop='min(iw,ih)':'min(iw,ih)'"`,
+        '--newline',
+        '--progress',
+        '--no-playlist',
+        '--ffmpeg-location', path.dirname(FFMPEG_BIN),
+        '-o', outTemplate,
+        '--', track.url,
+      ];
+
+      const child = spawn(YTDLP_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      job.activeChildren.add(child);
+
+      let stderrBuf = '';
+      const onLine = (line) => {
+        const m = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
+        if (m) {
+          const pct = Math.min(92, Math.max(4, parseFloat(m[1]) * 0.92));
+          emitJobProgress(job, track, trackIndex, 'Descargando audio…', pct);
+        } else if (/\[ExtractAudio\]|\[EmbedThumbnail\]|\[Metadata\]/.test(line)) {
+          emitJobProgress(job, track, trackIndex, 'Incrustando portada 1:1 y átomos ISyMusic…', 95);
+        }
+      };
+
+      let stdoutCarry = '';
+      child.stdout.on('data', (chunk) => {
+        stdoutCarry += chunk.toString('utf8');
+        const lines = stdoutCarry.split(/\r?\n/);
+        stdoutCarry = lines.pop() || '';
+        for (const l of lines) onLine(l);
+      });
+
+      child.stderr.on('data', (chunk) => {
+        stderrBuf += chunk.toString('utf8');
+      });
+
+      child.on('error', (err) => {
+        job.activeChildren.delete(child);
+        attReject(err);
+      });
+
+      child.on('close', (code) => {
+        job.activeChildren.delete(child);
+        if (job.cancelled) {
+          return attReject(new Error('Cancelado'));
+        }
+        const expectedPath = path.join(DOWNLOADS_DIR, finalName);
+        if (code === 0 && fs.existsSync(expectedPath)) {
+          return attResolve(expectedPath);
+        }
+        const errLine = formatYtDlpError(stderrBuf, code);
+        // Keep extraction diagnostics in operator logs, without URLs/session data.
+        console.warn(JSON.stringify({
+          component: 'yt-dlp', jobId: job.id, route: attempt.label, exitCode: code,
+          diagnostics: stderrBuf.split('\n').filter((line) => /WARNING:|ERROR:/i.test(line))
+            .slice(-8).map((line) => line.replace(/https?:\/\/\S+/g, '[URL]')),
+        }));
+        attReject(new Error(errLine));
+      });
     });
 
-    child.on('error', (err) => {
-      job.activeChildren.delete(child);
-      reject(err);
-    });
-
-    child.on('close', async (code) => {
-      job.activeChildren.delete(child);
-      if (job.cancelled) {
-        return reject(new Error('Cancelado'));
-      }
-      const expectedPath = path.join(DOWNLOADS_DIR, finalName);
-      if (code === 0 && fs.existsSync(expectedPath)) {
+    let lastErr = new Error('El servidor no pudo obtener el audio de YouTube.');
+    for (const attempt of attempts) {
+      if (job.cancelled) return reject(new Error('Cancelado'));
+      try {
+        const expectedPath = await runSingleAttempt(attempt);
         emitJobProgress(job, track, trackIndex, 'Sellando átomos MP4 para ISyMusic…', 98);
         await stampCleanMp4Atoms(expectedPath, {
           title: cleanTitle,
@@ -738,16 +804,12 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
           reused: false,
           meta: { title: cleanTitle, artist: cleanArtist, album: cleanAlbum },
         });
+      } catch (err) {
+        lastErr = err;
+        if (job.cancelled) return reject(new Error('Cancelado'));
       }
-      const errLine = formatYtDlpError(stderrBuf, code);
-      // Keep extraction diagnostics in operator logs, without URLs/session data.
-      console.warn(JSON.stringify({
-        component: 'yt-dlp', jobId: job.id, exitCode: code,
-        diagnostics: stderrBuf.split('\n').filter((line) => /WARNING:|ERROR:/i.test(line))
-          .slice(-8).map((line) => line.replace(/https?:\/\/\S+/g, '[URL]')),
-      }));
-      reject(new Error(errLine));
-    });
+    }
+    return reject(lastErr);
   });
 }
 
@@ -900,6 +962,8 @@ const server = http.createServer(async (req, res) => {
         ytdlp: YTDLP_BIN,
         ytdlpVersion: downloaderVersion,
         ffmpeg: FFMPEG_BIN,
+        cookiesLoaded: hasCookiesFile(),
+        proxy: warpProxy.getPublicStatus(),
         oauth: {
           configured: Boolean(clientId),
           connected: Boolean(clientId && sess),

@@ -10,6 +10,18 @@ RUN curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSI
     && chmod a+rx /usr/local/bin/yt-dlp \
     && test "$(yt-dlp --version)" = "${YTDLP_VERSION}"
 
+# Userspace Cloudflare WARP proxy (wgcf + wireproxy) to avoid datacenter IP 429/403 blocks.
+ARG WGCF_VERSION=2.3.1
+ARG WIREPROXY_VERSION=1.1.3
+RUN ARCH="$(dpkg --print-architecture)" \
+    && curl -fsSL "https://github.com/ViRb3/wgcf/releases/download/v${WGCF_VERSION}/wgcf_${WGCF_VERSION}_linux_${ARCH}" -o /usr/local/bin/wgcf \
+    && chmod a+rx /usr/local/bin/wgcf \
+    && curl -fsSL "https://github.com/windtf/wireproxy/releases/download/v${WIREPROXY_VERSION}/wireproxy_linux_${ARCH}.tar.gz" -o /tmp/wireproxy.tar.gz \
+    && tar -xzf /tmp/wireproxy.tar.gz -C /usr/local/bin wireproxy \
+    && rm -f /tmp/wireproxy.tar.gz \
+    && chmod a+rx /usr/local/bin/wireproxy \
+    && wireproxy -v
+
 WORKDIR /app
 COPY package.json server.mjs ./
 COPY lib ./lib
