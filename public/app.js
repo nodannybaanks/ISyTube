@@ -522,7 +522,7 @@ async function startDownload() {
       const okCount = d.completed?.length || 0;
       const failCount = d.failed?.length || 0;
 
-      $('#jobStage').textContent = cancelled ? 'CANCELADO' : 'COMPLETADO';
+      $('#jobStage').textContent = cancelled ? 'CANCELADO' : okCount ? 'COMPLETADO' : 'DESCARGA FALLIDA';
       $('#jobTrack').textContent = okCount
         ? `${okCount} ${okCount === 1 ? 'canción lista' : 'canciones listas'} en M4A`
         : 'No se completaron descargas';
@@ -551,7 +551,7 @@ async function startDownload() {
       if (failCount > 0) {
         const fl = $('#jobFailedList');
         fl.hidden = false;
-        fl.innerHTML = `Fallaron ${failCount}: ${d.failed.map((f) => esc(f.title)).join(', ')}`;
+        fl.innerHTML = `Fallaron ${failCount}: ${d.failed.map((f) => `${esc(f.title)}: ${esc(f.error || 'Error de descarga')}`).join('<br>')}`;
       }
       loadDownloadsBadge();
       updateDock();

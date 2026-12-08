@@ -6,6 +6,7 @@
  */
 
 import http from 'node:http';
+import { ytdlpBaseArgs as buildYtdlpBaseArgs, formatYtDlpError } from './lib/ytdlp-options.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -109,13 +110,7 @@ if (process.env.YTDLP_COOKIES_B64) {
 }
 
 function ytdlpBaseArgs() {
-  const args = ['--js-runtimes', 'node'];
-  if (fs.existsSync(COOKIES_FILE)) {
-    args.push('--cookies', COOKIES_FILE);
-  } else {
-    args.push('--extractor-args', 'youtube:player_client=tv_embedded,android_vr,web');
-  }
-  return args;
+  return buildYtdlpBaseArgs(fs.existsSync(COOKIES_FILE) ? COOKIES_FILE : '');
 }
 
 function extractVideoId(input) {
@@ -127,15 +122,6 @@ function extractVideoId(input) {
     if (m) return m[1];
   } catch {}
   return null;
-}
-
-function formatYtDlpError(stderr, code) {
-  const lines = String(stderr || '').trim().split('\n').filter(Boolean);
-  const errLine = [...lines].reverse().find((l) => /ERROR:/i.test(l)) || lines[lines.length - 1] || `yt-dlp salió con código ${code}`;
-  if (/not a bot|Sign in to confirm/i.test(errLine)) {
-    return 'YouTube bloqueó esta IP de servidor (anti-bot). Configura YTDLP_COOKIES_B64 en Render o usa el servidor en local.';
-  }
-  return errLine.replace(/^ERROR:\s*/i, '');
 }
 
 // ---------------------------------------------------------------------------
@@ -699,7 +685,7 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
       '--no-warnings',
       '--ffmpeg-location', path.dirname(FFMPEG_BIN),
       '-o', outTemplate,
-      track.url,
+      '--', track.url,
     ];
 
     const child = spawn(YTDLP_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
