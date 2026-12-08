@@ -736,15 +736,16 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
     });
 
     const runSingleAttempt = async (attempt) => {
-      const releaseExtract = await acquireExtractSlot();
+      const needsExtractGate = attempt.jsRuntime !== 'none';
+      const releaseExtract = needsExtractGate ? await acquireExtractSlot() : () => {};
       if (job.cancelled) {
         releaseExtract();
         throw new Error('Cancelado');
       }
       return new Promise((attResolve, attReject) => {
-        const extractTimer = setTimeout(releaseExtract, 45000);
+        const extractTimer = needsExtractGate ? setTimeout(releaseExtract, 45000) : null;
         const doneExtract = () => {
-          clearTimeout(extractTimer);
+          if (extractTimer) clearTimeout(extractTimer);
           releaseExtract();
         };
 
