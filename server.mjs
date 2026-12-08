@@ -692,6 +692,8 @@ function emitJobProgress(job, track, trackIndex, stage, trackPct) {
   });
 }
 
+let preferredDownloadRoute = '';
+
 // Semáforo para la fase de extracción/reto JS (EJS) de yt-dlp: evita que 5
 // procesos lancen el solver V8 al mismo milisegundo (lo que saturaría los 512 MB
 // de RAM en Render), permitiendo 5 descargas y empaquetados FFmpeg en paralelo.
@@ -733,6 +735,7 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
     const attempts = buildExtractionAttempts({
       proxy: warpProxy.getProxyUrl(),
       cookiesFile: getCookiesPath(),
+      preferredLabel: preferredDownloadRoute,
     });
 
     const runSingleAttempt = async (attempt) => {
@@ -829,6 +832,7 @@ function downloadTrackWithYtDlp(track, trackIndex, job) {
       if (job.cancelled) return reject(new Error('Cancelado'));
       try {
         const expectedPath = await runSingleAttempt(attempt);
+        preferredDownloadRoute = attempt.label;
         emitJobProgress(job, track, trackIndex, 'Sellando átomos MP4 para ISyMusic…', 98);
         await stampCleanMp4Atoms(expectedPath, {
           title: cleanTitle,
@@ -1005,6 +1009,7 @@ const server = http.createServer(async (req, res) => {
         ytdlpVersion: downloaderVersion,
         ffmpeg: FFMPEG_BIN,
         trackConcurrency: TRACK_CONCURRENCY,
+        preferredRoute: preferredDownloadRoute || null,
         cookiesLoaded: hasCookiesFile(),
         proxy: warpProxy.getPublicStatus(),
         oauth: {
